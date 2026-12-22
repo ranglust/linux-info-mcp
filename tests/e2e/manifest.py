@@ -93,4 +93,21 @@ TOOL_ARGS: dict[str, list[dict]] = {
     # the host has no docker / no containers (error baseline).
     "docker_inspect": [{"targets": ["e2e-nonexistent"]}],
     "docker_logs": [{"container": "e2e-nonexistent", "tail": 50}],
+    # zfs: needs zfsutils; hosts without ZFS (or without pools) yield an error/empty
+    # baseline, which the compare step matches. Pool-free args avoid per-host names.
+    "zpool_status": [{}, {"unhealthy_only": True}],
+    "zpool_list": [{}, {"scripted": True, "parsable": True}],
+    "zpool_iostat": [{}, {"interval": 1, "count": 2, "skip_first": True}],
+    "zpool_get": [{"properties": ["health", "size"], "scripted": True}],
+    "zpool_history": [{"tail_lines": 20}],
+    "zpool_events": [{"tail_lines": 20}],
+    "zfs_list": [{}, {"types": ["filesystem", "volume"], "properties": ["name", "used"]}],
+    "zfs_get": [{"properties": ["compression", "compressratio"], "scripted": True}],
+    "zfs_snapshots": [{"tail_lines": 20}],
+    # raid: /proc/mdstat exists whenever the md module is loaded; absent otherwise
+    # (error baseline). mdadm/hwraid need root + the tool; error baseline elsewhere.
+    "mdstat": [{}, {"output_mode": "parsed"}],
+    "mdadm_detail": [{}],
+    "mdadm_examine": [{}],
+    "hwraid": [{"cli": "storcli64", "query": "summary"}],
 }

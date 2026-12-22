@@ -1,6 +1,6 @@
 import pytest
 
-from linux_info_mcp.tools._parsers import parse_df, parse_free
+from linux_info_mcp.tools._parsers import parse_df, parse_free, parse_mdstat
 
 # ---------------------------------------------------------------------------
 # parse_df
@@ -158,3 +158,90 @@ def test_parse_free_garbage_no_exception():
 
 def test_parse_free_empty():
     assert parse_free("") == []
+
+
+# ---------------------------------------------------------------------------
+# parse_mdstat
+# ---------------------------------------------------------------------------
+
+_MDSTAT = """\
+Personalities : [raid1] [raid6] [raid5] [raid4] [linear]
+md0 : active raid1 sdb1[1] sda1[0]
+      1048512 blocks super 1.2 [2/2] [UU]
+      bitmap: 0/1 pages [0KB], 65536KB chunk
+
+md1 : active raid5 sdd[3](S) sdc[2] sdb[1](F) sda[0]
+      2930133504 blocks super 1.2 level 5, 512k chunk, algorithm 2 [3/2] [U_U]
+      [==>..................]  recovery = 12.6% (132096/1048512) finish=0.6min speed=22016K/sec
+
+md2 : active (auto-read-only) raid1 sdf[1] sde[0]
+      976630464 blocks super 1.2 [2/2] [UU]
+        resync=PENDING
+
+md127 : inactive sdg[0](S)
+      976630488 blocks super 1.2
+
+md3 : active linear sdh[0] sdi[1]
+      1953260544 blocks super 1.2 0k rounding
+
+unused devices: <none>
+"""
+
+
+def test_parse_mdstat_full():
+    out = parse_mdstat(_MDSTAT)
+    assert out["personalities"] == ["raid1", "raid6", "raid5", "raid4", "linear"]
+    assert out["unused_devices"] == "<none>"
+    names = [a["name"] for a in out["arrays"]]
+    assert names == ["md0", "md1", "md2", "md127", "md3"]
+    md0, md1, md2, md127, md3 = out["arrays"]
+
+    assert md0["level"] == "raid1" and md0["state"] == "active"
+    assert md0["devices"] == [
+        {"name": "sdb1", "role": 1, "flags": []},
+        {"name": "sda1", "role": 0, "flags": []},
+    ]
+    assert md0["blocks"] == 1048512 and md0["metadata"] == "1.2"
+    assert (md0["raid_disks"], md0["active_disks"], md0["status"]) == (2, 2, "UU")
+    assert md0["degraded"] is False
+    assert md0["bitmap"] == "0/1 pages [0KB], 65536KB chunk"
+    assert md0["sync"] is None
+
+    assert md1["degraded"] is True
+    assert md1["failed"] == ["sdb"] and md1["spares"] == ["sdd"]
+    assert md1["status"] == "U_U"
+    assert md1["sync"] == {
+        "action": "recovery",
+        "percent": 12.6,
+        "done": 132096,
+        "total": 1048512,
+        "finish": "0.6min",
+        "speed": "22016K/sec",
+    }
+
+    assert md2["read_only"] == "auto-read-only"
+    assert md2["sync"] == {"action": "resync", "state": "PENDING"}
+    assert md2["degraded"] is False
+
+    assert md127["state"] == "inactive" and md127["level"] is None
+    assert md127["devices"] == [{"name": "sdg", "role": 0, "flags": ["S"]}]
+    assert md127["spares"] == ["sdg"]
+
+    assert md3["level"] == "linear" and md3["raid_disks"] is None
+    assert md3["degraded"] is False
+
+
+def test_parse_mdstat_no_arrays():
+    out = parse_mdstat("Personalities : \nunused devices: <none>\n")
+    assert out == {"personalities": [], "arrays": [], "unused_devices": "<none>"}
+
+
+@pytest.mark.parametrize("bad", ["", "garbage\n", "md0 : active raid1 sda[0]\n"])
+def test_parse_mdstat_rejects_non_mdstat(bad):
+    with pytest.raises(ValueError):
+        parse_mdstat(bad)
+
+
+def test_parse_mdstat_ignores_junk_lines():
+    out = parse_mdstat("Personalities : [raid1]\nweird line\nmd0 : active raid1 sda[0]\n zzz\n")
+    assert out["arrays"][0]["devices"] == [{"name": "sda", "role": 0, "flags": []}]

@@ -114,3 +114,40 @@ def test_non_privileged_tool_not_prefixed(monkeypatch):
     monkeypatch.setenv("LINUX_INFO_SUDO", "1")
     assert "sudo" not in net.build_remote_cmd_ss()
     assert net.build_remote_cmd_ip_addr() == "LC_ALL=C ip -o addr show"
+
+
+def test_zfs_raid_privileged_tools_sudo(monkeypatch):
+    from linux_info_mcp.tools import raid, zfs
+
+    monkeypatch.setenv("LINUX_INFO_SUDO", "1")
+    assert (
+        zfs.build_remote_cmd_zpool_history(pool="tank")
+        == "LC_ALL=C sudo -n zpool history -- tank | tail -n 200"
+    )
+    assert zfs.build_remote_cmd_zpool_events() == "LC_ALL=C sudo -n zpool events | tail -n 200"
+    assert raid.build_remote_cmd_mdadm_detail() == "LC_ALL=C sudo -n mdadm --detail --scan"
+    assert (
+        raid.build_remote_cmd_mdadm_examine(device="/dev/sda1")
+        == "LC_ALL=C sudo -n mdadm --examine /dev/sda1"
+    )
+    assert (
+        raid.build_remote_cmd_hwraid(cli="storcli64", query="summary")
+        == "LC_ALL=C sudo -n storcli64 /call show nolog"
+    )
+
+
+def test_zfs_raid_unprivileged_tools_not_prefixed(monkeypatch):
+    from linux_info_mcp.tools import raid, zfs
+
+    monkeypatch.setenv("LINUX_INFO_SUDO", "1")
+    for cmd in (
+        zfs.build_remote_cmd_zpool_status(),
+        zfs.build_remote_cmd_zpool_list(),
+        zfs.build_remote_cmd_zpool_iostat(),
+        zfs.build_remote_cmd_zpool_get(),
+        zfs.build_remote_cmd_zfs_list(),
+        zfs.build_remote_cmd_zfs_get(),
+        zfs.build_remote_cmd_zfs_snapshots(),
+        raid.build_remote_cmd_mdstat(),
+    ):
+        assert "sudo" not in cmd

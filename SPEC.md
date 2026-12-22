@@ -1,6 +1,6 @@
 # linux-info-mcp — Specification
 
-MCP server that runs read-only diagnostic commands on remote hosts via SSH. Exposes per-tool wrappers around common Linux inspection commands. 79 tools across 18 modules (files, archive, systemd, journalctl, perf, sampling, net, lldp, proc, disk, kernel, pkg, sys, time, fs, docker, facts, triage). Each tool targets a single `host` or, via `hosts`, a bounded parallel fan-out (see below).
+MCP server that runs read-only diagnostic commands on remote hosts via SSH. Exposes per-tool wrappers around common Linux inspection commands. 92 tools across 20 modules (files, archive, systemd, journalctl, perf, sampling, net, lldp, proc, disk, zfs, raid, kernel, pkg, sys, time, fs, docker, facts, triage). Each tool targets a single `host` or, via `hosts`, a bounded parallel fan-out (see below).
 
 ## Goals & Non-Goals
 
@@ -49,7 +49,7 @@ Parsing is **optional per tool** (`ToolSpec.parser`). When `output_mode` is non-
 | `skipped_truncated` | Output hit `LINUX_INFO_MAX_BYTES`; not parsed (partial data would mislead). | yes |
 | `error: <ExcName>` | Parser raised; exception type recorded. | yes |
 
-`raw` mode sets no `parse_status` (zero behavior change). v1 ships reference parsers for `df` (list of mount rows) and `free` (list of samples, each `{mem, swap}`); `interval`/`count` multi-sample `free` parses to one entry per sample. Native-JSON tools (`lsblk`, `findmnt`, etc.) are out of scope — they emit JSON only when their own flag is set.
+`raw` mode sets no `parse_status` (zero behavior change). v1 ships reference parsers for `df` (list of mount rows), `free` (list of samples, each `{mem, swap}`) and `mdstat` (arrays with member/sync/degraded state, see §89); `interval`/`count` multi-sample `free` parses to one entry per sample. Native-JSON tools (`lsblk`, `findmnt`, etc.) are out of scope — they emit JSON only when their own flag is set.
 
 ## Tools
 
@@ -1286,6 +1286,210 @@ Attach `strace` to an existing process on a remote host for a bounded duration. 
 
 ---
 
+### 80. `zpool_status`
+
+Pool health, vdev tree, read/write/checksum errors, scrub/resilver progress.
+
+**Args**
+- `host: str` — required.
+- `pool: str | None` — `re.fullmatch` `[A-Za-z][A-Za-z0-9_.:-]{0,254}` (pool names start with a letter, so never a flag or a number). Positional after `--`.
+- `verbose` (`-v`), `unhealthy_only` (`-x`), `full_paths` (`-P`), `resolve_links` (`-L`), `parsable` (`-p`), `trim` (`-t`), `slow_ios` (`-s`), `dedup` (`-D`), `json` (`-j`, OpenZFS >= 2.3): `bool | None`.
+
+**Behavior**
+- Remote command: `LC_ALL=C zpool status [flags...] [-- <pool>]`.
+
+**Returns** `{stdout, stderr, exit_code, truncated}`.
+
+### 81. `zpool_list`
+
+**Args**
+- `host: str` — required.
+- `pool: str | None` — as §80.
+- `verbose` (`-v`), `scripted` (`-H`), `parsable` (`-p`), `json` (`-j`): `bool | None`.
+- `properties: list[str] | None` — 1–32 entries, each `re.fullmatch` `[a-z][a-z0-9_.:@-]{0,127}`. Joined → `-o <a,b,...>`.
+
+**Behavior**
+- Remote command: `LC_ALL=C zpool list [flags...] [-o <props>] [-- <pool>]`.
+
+**Returns** `{stdout, stderr, exit_code, truncated}`.
+
+### 82. `zpool_iostat`
+
+**Args**
+- `host: str` — required.
+- `pool: str | None` — as §80.
+- `verbose` (`-v`), `latency` (`-l`), `queue` (`-q`), `parsable` (`-p`), `scripted` (`-H`), `skip_first` (`-y`, requires `interval`): `bool | None`.
+- `interval: int | None` — `[1, 10]` seconds.
+- `count: int | None` — `[1, 20]`; requires `interval`. Defaults to `1` when `interval` is set, so sampling never runs unbounded. `interval * count <= 20`.
+
+**Behavior**
+- Remote command: `LC_ALL=C zpool iostat [flags...] [-- [<pool>] [<interval> <count>]]`. No `interval` = one-shot totals since import.
+
+**Returns** `{stdout, stderr, exit_code, truncated}`.
+
+### 83. `zpool_get`
+
+**Args**
+- `host: str` — required.
+- `properties: list[str] | None` — as §81. Default `all`.
+- `pool: str | None` — as §80.
+- `scripted` (`-H`), `parsable` (`-p`): `bool | None`.
+
+**Behavior**
+- Remote command: `LC_ALL=C zpool get [-H] [-p] -- <props> [<pool>]`.
+
+**Returns** `{stdout, stderr, exit_code, truncated}`.
+
+### 84. `zpool_history`
+
+Commands applied to pools. Privilege-prone (`sudo -n` when `LINUX_INFO_SUDO`).
+
+**Args**
+- `host: str` — required.
+- `pool: str | None` — as §80.
+- `internal` (`-i`), `long` (`-l`): `bool | None`.
+- `tail_lines: int | None` — `[1, 10000]`, default `200`.
+
+**Behavior**
+- Remote command: `LC_ALL=C [sudo -n] zpool history [-i] [-l] [-- <pool>] | tail -n <N>`. Exit code is `tail`'s (as `dmesg`); check `stderr`.
+
+**Returns** `{stdout, stderr, exit_code, truncated}`.
+
+### 85. `zpool_events`
+
+ZFS event log (I/O and checksum errors, state changes). Privilege-prone. `-c` (clears the log) and `-f` (follows forever) are never emitted; no arg reaches them.
+
+**Args**
+- `host: str` — required.
+- `pool: str | None` — as §80.
+- `verbose` (`-v`), `scripted` (`-H`): `bool | None`.
+- `tail_lines: int | None` — `[1, 10000]`, default `200`. Cuts by line, so with `verbose` the first event may be partial.
+
+**Behavior**
+- Remote command: `LC_ALL=C [sudo -n] zpool events [-v] [-H] [-- <pool>] | tail -n <N>`.
+
+**Returns** `{stdout, stderr, exit_code, truncated}`.
+
+### 86. `zfs_list`
+
+**Args**
+- `host: str` — required.
+- `dataset: str | None` — `re.fullmatch` `[A-Za-z][A-Za-z0-9_.:-]*(/[A-Za-z0-9_.:-]+)*([@#][A-Za-z0-9_.:-]+)?`, max 255 chars (filesystem/volume, optional `@snapshot` or `#bookmark`). Positional after `--`.
+- `recursive` (`-r`), `scripted` (`-H`), `parsable` (`-p`), `json` (`-j`, OpenZFS >= 2.3): `bool | None`.
+- `depth: int | None` — `[0, 64]` → `-d <n>`.
+- `types: list[str] | None` — whitelist `filesystem`, `volume`, `snapshot`, `bookmark`, `all` → `-t <a,b>`.
+- `properties: list[str] | None` — as §81 → `-o`.
+- `sort` / `sort_desc: str | None` — one property name (§81 regex) → `-s` / `-S`. Mutually exclusive.
+
+**Behavior**
+- Remote command: `LC_ALL=C zfs list [flags...] [-d N] [-t types] [-o props] [-s|-S prop] [-- <dataset>]`.
+
+**Returns** `{stdout, stderr, exit_code, truncated}`.
+
+### 87. `zfs_get`
+
+**Args**
+- `host: str` — required.
+- `properties: list[str] | None` — as §81. Default `all`.
+- `dataset: str | None` — as §86.
+- `recursive`, `scripted`, `parsable`, `json`, `depth`, `types` — as §86.
+- `sources: list[str] | None` — whitelist `local`, `default`, `inherited`, `temporary`, `received`, `none` → `-s <a,b>`.
+
+**Behavior**
+- Remote command: `LC_ALL=C zfs get [flags...] [-d N] [-t types] [-s sources] -- <props> [<dataset>]`.
+
+**Returns** `{stdout, stderr, exit_code, truncated}`.
+
+### 88. `zfs_snapshots`
+
+Snapshot listing sorted by creation, bounded to the newest N.
+
+**Args**
+- `host: str` — required.
+- `dataset: str | None` — as §86. Without it, all snapshots on the host.
+- `recursive: bool | None` — requires `dataset`. `true` → `-r` (descendants too); `false` → `-d 1` (that dataset only).
+- `properties: list[str] | None` — as §81. Default `name,used,refer,creation`.
+- `parsable: bool | None` — `-p` (exact bytes, epoch creation).
+- `tail_lines: int | None` — `[1, 10000]`, default `100`.
+
+**Behavior**
+- Remote command: `LC_ALL=C zfs list -H -t snapshot [-p] -o <props> -s creation [-r|-d 1 -- <dataset>] | tail -n <N>`.
+- Tab-separated, no header (`-H`); columns follow `properties`. Oldest→newest; the tail keeps the newest.
+
+**Returns** `{stdout, stderr, exit_code, truncated}`.
+
+### 89. `mdstat`
+
+Linux software RAID state from `/proc/mdstat`. Has a parser (`output_mode=parsed|both`).
+
+**Args**
+- `host: str` — required.
+
+**Behavior**
+- Remote command: `LC_ALL=C cat /proc/mdstat`.
+- Parsed: `{personalities: [...], arrays: [{name, state, read_only, level, devices: [{name, role, flags}], blocks, metadata, raid_disks, active_disks, status, degraded, failed, spares, sync, bitmap}], unused_devices}`. `flags` are the mdstat letters (`F` faulty, `S` spare, `W` write-mostly, `R` replacement, `J` journal). `sync` is `{action, percent, done, total, finish, speed}` while running, `{action, state}` for `resync=PENDING`/`DELAYED`, else `null`. `degraded` = any faulty member, `active_disks < raid_disks`, or `_` in `status`. Input without the `Personalities` header raises (→ `parse_status: error: ValueError`).
+
+**Returns** `{stdout, stderr, exit_code, truncated}`.
+
+### 90. `mdadm_detail`
+
+Privilege-prone.
+
+**Args**
+- `host: str` — required.
+- `device: str | None` — `re.fullmatch` `/dev/[A-Za-z0-9._/-]{1,128}`, no `..` components. The leading `/` rules out flag injection, so no `--` is emitted.
+- `export: bool | None` — `--export` (key=value). Requires `device`.
+- `verbose: bool | None` — `--verbose`.
+
+**Behavior**
+- Remote command: `LC_ALL=C [sudo -n] mdadm --detail <device>` or, with no device, `mdadm --detail --scan`, plus flags.
+
+**Returns** `{stdout, stderr, exit_code, truncated}`.
+
+### 91. `mdadm_examine`
+
+Member superblock. Privilege-prone.
+
+**Args**
+- `host: str` — required.
+- `device: str | None` — as §90.
+- `verbose: bool | None` — `--verbose`.
+
+**Behavior**
+- Remote command: `LC_ALL=C [sudo -n] mdadm --examine [--verbose] <device>` or `mdadm --examine --scan [--verbose]`.
+
+**Returns** `{stdout, stderr, exit_code, truncated}`.
+
+### 92. `hwraid`
+
+Hardware RAID controller state via the vendor CLI. Privilege-prone. Both the binary and the query are whitelist lookups mapped to fixed read-only argv (`show` / `GETCONFIG` / `LIST` only); no raw passthrough.
+
+**Args**
+- `host: str` — required.
+- `cli: str` — required. Exact-match whitelist: `storcli64`, `storcli`, `perccli64`, `perccli`, `/opt/MegaRAID/storcli/storcli64`, `/opt/MegaRAID/perccli/perccli64` (MegaRAID family), `ssacli`, `arcconf`.
+- `query: str` — required. Allowed per family (others → `validation_error`):
+
+| query | storcli/perccli (`<c>` = `/call` or `/c<n>`) | ssacli (`<c>` = `ctrl all` or `ctrl slot=<n>`) | arcconf (`<n>` default 1) |
+|-------|------|------|------|
+| `summary` | `<c> show` | `<c> show config` | `LIST` |
+| `controllers` | `<c> show all` | `<c> show detail` | `GETCONFIG <n> AD` |
+| `virtual_drives` | `<c>/vall show all` | `ctrl slot=<n> ld all show detail` (needs `controller`) | `GETCONFIG <n> LD` |
+| `physical_drives` | `<c>/eall/sall show all` | `ctrl slot=<n> pd all show detail` (needs `controller`) | `GETCONFIG <n> PD` |
+| `battery` | `<c>/bbu show all` | — | — |
+| `cachevault` | `<c>/cv show all` | — | — |
+| `status` | — | `<c> show status` | — |
+| `all` | — | `<c> show config detail` | `GETCONFIG <n> AL` |
+
+- `controller: int | None` — `[0, 63]`; arcconf requires `>= 1`.
+- `json: bool | None` — storcli/perccli only → trailing `J`.
+
+**Behavior**
+- Remote command: `LC_ALL=C [sudo -n] <cli> <preset argv...>`. storcli/perccli always get a trailing `nolog` and arcconf `nologs`, so the CLI does not write its log file (`storcli.log`, `UcliEvt.log`) into the remote working directory. Very old CLI versions that reject these keywords fail with a non-zero exit.
+
+**Returns** `{stdout, stderr, exit_code, truncated}`.
+
+---
+
 ## Configuration (environment variables)
 
 | Var | Default | Meaning |
@@ -1322,7 +1526,7 @@ Every result with an integer `exit_code` also gains `error_kind`, normalized fro
 
 ### Privilege escalation (opt-in, off by default)
 
-`LINUX_INFO_SUDO=1` makes the **privilege-prone** tools prefix their remote command with `sudo -n` (`-n` = non-interactive: it fails fast instead of hanging on a password prompt). The set is exactly those tools that plausibly need root: `smartctl`, `dmidecode`, `dmesg`, `ethtool`, `nft_list`, `iptables_list`, `conntrack`, `lldp_neighbors`, `lldp_interfaces`, `lldp_statistics`, `lldp_chassis`, `strace`. Non-privileged tools are never prefixed (no point, and it would needlessly widen the required sudoers).
+`LINUX_INFO_SUDO=1` makes the **privilege-prone** tools prefix their remote command with `sudo -n` (`-n` = non-interactive: it fails fast instead of hanging on a password prompt). The set is exactly those tools that plausibly need root: `smartctl`, `dmidecode`, `dmesg`, `ethtool`, `nft_list`, `iptables_list`, `conntrack`, `lldp_neighbors`, `lldp_interfaces`, `lldp_statistics`, `lldp_chassis`, `strace`, `zpool_history`, `zpool_events`, `mdadm_detail`, `mdadm_examine`, `hwraid`. Non-privileged tools are never prefixed (no point, and it would needlessly widen the required sudoers).
 
 **Design:** the server is mechanism; **sudoers is policy.** `sudo -n` is applied per-tool to the specific binary (e.g. `LC_ALL=C sudo -n smartctl ...`), never as a blanket `sudo sh -c '<pipeline>'` — the latter would require passwordless `sudo sh` (effective root, unconstrainable by sudoers) and defeat the point. What the escalation can actually do is bounded entirely by the operator's sudoers file, which they already control. The feature grants nothing the login user is not already granted.
 
@@ -1368,6 +1572,8 @@ linux-info-mcp/
       lldp.py                # lldp_neighbors, lldp_interfaces, lldp_statistics, lldp_chassis
       proc.py                # lsof, pgrep, pidof, top, proc_limits, strace
       disk.py                # du, lsblk, blkid, smartctl, blockdev
+      zfs.py                 # zpool_status, zpool_list, zpool_iostat, zpool_get, zpool_history, zpool_events, zfs_list, zfs_get, zfs_snapshots
+      raid.py                # mdstat, mdadm_detail, mdadm_examine, hwraid
       kernel.py              # dmesg, uname, sysctl, slabtop, numastat, cgroup_stats, systemd_analyze
       pkg.py                 # dpkg_list, rpm_list, apt_list_installed, reboot_required
       sys.py                 # uptime, who, last, lscpu, lsmem, dmidecode, lspci, lsusb, sensors
@@ -1392,6 +1598,8 @@ linux-info-mcp/
       test_lldp.py
       test_proc.py
       test_disk.py
+      test_zfs.py
+      test_raid.py
       test_kernel.py
       test_pkg.py
       test_sys.py
@@ -1407,7 +1615,7 @@ linux-info-mcp/
   SECURITY.md                # threat model + reporting
 ```
 
-79 tools across 18 modules. `server.py` auto-discovers every non-underscore submodule of `tools/` via `pkgutil.iter_modules` and aggregates each module's `TOOLS` list — adding a tool needs no edit to `server.py`.
+92 tools across 20 modules. `server.py` auto-discovers every non-underscore submodule of `tools/` via `pkgutil.iter_modules` and aggregates each module's `TOOLS` list — adding a tool needs no edit to `server.py`.
 
 Per-tool registration contract (`linux_info_mcp/tools/__init__.py`):
 

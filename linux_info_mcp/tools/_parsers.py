@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 _DF_HEADER = ["Filesystem", "1K-blocks", "Used", "Available", "Use%"]
 
 
@@ -106,3 +108,97 @@ def parse_free(stdout: str) -> list[dict]:
                 samples.append(cur)
             cur["swap"] = swap
     return samples
+
+
+_MD_ARRAY_RE = re.compile(r"^(md\S*)\s*:\s*(active|inactive)\s*(?:\(([^)]*)\))?\s*(.*)$")
+_MD_DEV_RE = re.compile(r"^(\S+?)\[(\d+)\]((?:\([A-Z]\))*)$")
+_MD_BLOCKS_RE = re.compile(r"^(\d+)\s+blocks(?:\s+super\s+(\S+))?")
+_MD_STATUS_RE = re.compile(r"\[(\d+)/(\d+)\]\s+\[([U_]+)\]")
+_MD_SYNC_RE = re.compile(
+    r"(resync|recovery|reshape|check|repair)\s*=\s*([\d.]+)%\s*\((\d+)/(\d+)\)"
+    r"(?:\s+finish=(\S+))?(?:\s+speed=(\S+))?"
+)
+_MD_SYNC_STATE_RE = re.compile(r"(resync|recovery|reshape|check|repair)\s*=\s*([A-Z]+)")
+
+
+def _md_device(token: str) -> dict | None:
+    m = _MD_DEV_RE.match(token)
+    if not m:
+        return None
+    return {"name": m.group(1), "role": int(m.group(2)), "flags": re.findall(r"[A-Z]", m.group(3))}
+
+
+def _md_finish(arr: dict) -> None:
+    devs = arr["devices"]
+    arr["failed"] = [d["name"] for d in devs if "F" in d["flags"]]
+    arr["spares"] = [d["name"] for d in devs if "S" in d["flags"]]
+    rd, ad, st = arr.get("raid_disks"), arr.get("active_disks"), arr.get("status")
+    arr["degraded"] = bool(
+        arr["failed"] or (rd is not None and ad is not None and ad < rd) or (st and "_" in st)
+    )
+
+
+def parse_mdstat(stdout: str) -> dict:
+    """Parse /proc/mdstat into {personalities, arrays, unused_devices}. Raises on non-mdstat input."""
+    lines = stdout.splitlines()
+    if not lines or not lines[0].startswith("Personalities"):
+        raise ValueError("not /proc/mdstat output (missing Personalities header)")
+    personalities = re.findall(r"\[([^\]]+)\]", lines[0])
+    arrays: list[dict] = []
+    unused: str | None = None
+    cur: dict | None = None
+    for raw in lines[1:]:
+        line = raw.strip()
+        if not line:
+            continue
+        m = _MD_ARRAY_RE.match(line)
+        if m:
+            if cur is not None:
+                _md_finish(cur)
+            tokens = m.group(4).split()
+            level = tokens[0] if tokens and _md_device(tokens[0]) is None else None
+            devs = [d for t in (tokens[1:] if level else tokens) if (d := _md_device(t))]
+            cur = {
+                "name": m.group(1),
+                "state": m.group(2),
+                "read_only": m.group(3),
+                "level": level,
+                "devices": devs,
+                "blocks": None,
+                "metadata": None,
+                "raid_disks": None,
+                "active_disks": None,
+                "status": None,
+                "sync": None,
+                "bitmap": None,
+            }
+            arrays.append(cur)
+            continue
+        if line.startswith("unused devices:"):
+            unused = line.partition(":")[2].strip()
+            continue
+        if cur is None:
+            continue
+        if bm := _MD_BLOCKS_RE.match(line):
+            cur["blocks"] = int(bm.group(1))
+            cur["metadata"] = bm.group(2)
+            if sm := _MD_STATUS_RE.search(line):
+                cur["raid_disks"] = int(sm.group(1))
+                cur["active_disks"] = int(sm.group(2))
+                cur["status"] = sm.group(3)
+        elif sy := _MD_SYNC_RE.search(line):
+            cur["sync"] = {
+                "action": sy.group(1),
+                "percent": float(sy.group(2)),
+                "done": int(sy.group(3)),
+                "total": int(sy.group(4)),
+                "finish": sy.group(5),
+                "speed": sy.group(6),
+            }
+        elif ss := _MD_SYNC_STATE_RE.search(line):
+            cur["sync"] = {"action": ss.group(1), "state": ss.group(2)}
+        elif line.startswith("bitmap:"):
+            cur["bitmap"] = line.partition(":")[2].strip()
+    if cur is not None:
+        _md_finish(cur)
+    return {"personalities": personalities, "arrays": arrays, "unused_devices": unused}

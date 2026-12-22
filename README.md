@@ -3,7 +3,7 @@
 ![tests](https://github.com/ranglust/linux-info-mcp/actions/workflows/tests.yml/badge.svg)
 [![codecov](https://codecov.io/gh/ranglust/linux-info-mcp/branch/main/graph/badge.svg)](https://codecov.io/gh/ranglust/linux-info-mcp)
 
-MCP server that runs read-only diagnostic commands on remote hosts via SSH. 79 tools across 18 modules:
+MCP server that runs read-only diagnostic commands on remote hosts via SSH. 92 tools across 20 modules:
 
 - files: `read_file`, `find_files`, `read_binary`
 - archive: `archive_list`, `archive_read`
@@ -15,6 +15,8 @@ MCP server that runs read-only diagnostic commands on remote hosts via SSH. 79 t
 - lldp: `lldp_neighbors`, `lldp_interfaces`, `lldp_statistics`, `lldp_chassis`
 - proc: `lsof`, `pgrep`, `pidof`, `top`, `proc_limits`, `strace`
 - disk: `du`, `lsblk`, `blkid`, `smartctl`, `blockdev`
+- zfs: `zpool_status`, `zpool_list`, `zpool_iostat`, `zpool_get`, `zpool_history`, `zpool_events`, `zfs_list`, `zfs_get`, `zfs_snapshots`
+- raid: `mdstat`, `mdadm_detail`, `mdadm_examine`, `hwraid`
 - kernel: `dmesg`, `uname`, `sysctl`, `slabtop`, `numastat`, `cgroup_stats`, `systemd_analyze`
 - pkg: `dpkg_list`, `rpm_list`, `apt_list_installed`, `reboot_required`
 - sys: `uptime`, `who`, `last`, `lscpu`, `lsmem`, `dmidecode`, `lspci`, `lsusb`, `sensors`
@@ -152,7 +154,7 @@ Pass `output_mode` to control the response shape: `raw` (default, `stdout` text)
 
 ## Privilege
 
-The server runs as your SSH login user and never escalates on its own. Tools that need root (`smartctl`, `dmidecode`, `nft_list`, `iptables_list`, `conntrack`, often `dmesg`, `ethtool` for some modes, the `lldp_*` tools) otherwise fail with a permission error.
+The server runs as your SSH login user and never escalates on its own. Tools that need root (`smartctl`, `dmidecode`, `nft_list`, `iptables_list`, `conntrack`, often `dmesg`, `ethtool` for some modes, the `lldp_*` tools, `zpool_history`, `zpool_events`, `mdadm_*`, `hwraid`) otherwise fail with a permission error.
 
 **Detection (always on):** a failed command whose stderr looks like a permission error gets `privilege_error: true` added to its result, so the agent knows to use a privileged path instead of guessing. Every result also carries `error_kind` (`ok`/`timeout`/`auth`/`dns`/`unreachable`/`not_found`/`privilege`/`nonzero`) so the agent can pick retry vs switch-host vs escalate vs give-up.
 
