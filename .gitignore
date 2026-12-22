@@ -9,3 +9,5 @@ htmlcov/
 *.egg-info/
 dist/
 build/
+.claude/settings.local.json
+.claude/session-metrics
