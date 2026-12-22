@@ -141,7 +141,7 @@ Every tool takes either a single `host` (string) or a list of `hosts` (array) â€
 
 ## Output modes
 
-Pass `output_mode` to control the response shape: `raw` (default, `stdout` text), `parsed` (structured object, `stdout` dropped), or `both`. `LINUX_INFO_OUTPUT_MODE` locks it server-side, overriding the arg. Tools with a parser (currently `df`, `free`) populate `parsed`; others report `parse_status: "unsupported"` and fall back to raw. Truncated or non-zero output is never parsed.
+Pass `output_mode` to control the response shape: `raw` (default, `stdout` text), `parsed` (structured object, `stdout` dropped), or `both`. `LINUX_INFO_OUTPUT_MODE` locks it server-side, overriding the arg. Tools with a parser (currently `df`, `free`, `mdstat`, `zpool_list`) populate `parsed`; others report `parse_status: "unsupported"` and fall back to raw. Truncated or non-zero output is never parsed.
 
 ```json
 // df with {"host": "h1", "output_mode": "parsed"}

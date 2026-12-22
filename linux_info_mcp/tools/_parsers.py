@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 
 _DF_HEADER = ["Filesystem", "1K-blocks", "Used", "Available", "Use%"]
@@ -202,3 +203,34 @@ def parse_mdstat(stdout: str) -> dict:
     if cur is not None:
         _md_finish(cur)
     return {"personalities": personalities, "arrays": arrays, "unused_devices": unused}
+
+
+_ZPOOL_VDEV_CLASSES = {"logs", "cache", "spare", "spares", "special", "dedup"}
+
+
+def _zpool_value(v: str):
+    if v == "-":
+        return None
+    return int(v) if v.isdigit() else v
+
+
+def parse_zpool_list(stdout: str):
+    """Parse zpool list (header or -j) into [{name, size, ..., vdevs?}]. Raises without a header."""
+    text = stdout.strip()
+    if not text:
+        return []
+    if text.startswith("{"):
+        return json.loads(text)
+    lines = [line for line in stdout.splitlines() if line.strip()]
+    cols = [c.lower() for c in lines[0].split()]
+    if not cols or cols[0] != "name":
+        raise ValueError(f"unexpected zpool list header: {lines[0]!r}")
+    pools: list[dict] = []
+    for line in lines[1:]:
+        row = dict(zip(cols, (_zpool_value(v) for v in line.split()), strict=False))
+        nested = line[0].isspace() or row.get("name") in _ZPOOL_VDEV_CLASSES
+        if nested and pools:
+            pools[-1].setdefault("vdevs", []).append(row)
+        else:
+            pools.append(row)
+    return pools

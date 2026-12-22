@@ -1,3 +1,5 @@
+import shlex
+
 import pytest
 
 import linux_info_mcp.tools.zfs as mod
@@ -199,6 +201,13 @@ def test_zpool_list_all_flags(monkeypatch):
     assert cap["cmd"] == "LC_ALL=C zpool list -v -H -p -j -o name,size,health -- tank"
 
 
+def test_zpool_list_has_parser():
+    from linux_info_mcp.tools._parsers import parse_zpool_list
+
+    spec = next(t for t in mod.TOOLS if t.name == "zpool_list")
+    assert spec.parser is parse_zpool_list
+
+
 def test_zpool_list_rejects_prop_injection(monkeypatch):
     _stub(monkeypatch)
     with pytest.raises(ValueError):
@@ -299,7 +308,8 @@ def test_zpool_get_all_flags(monkeypatch):
 def test_zpool_history_default(monkeypatch):
     cap = _stub(monkeypatch)
     mod.handle_zpool_history({"host": "h1"})
-    assert cap["cmd"] == "LC_ALL=C zpool history | tail -n 200"
+    assert cap["cmd"].startswith("LC_ALL=C zpool history | awk -v n=200 'function flush(")
+    assert "tail" not in cap["cmd"]
 
 
 def test_zpool_history_all_flags(monkeypatch):
@@ -307,7 +317,7 @@ def test_zpool_history_all_flags(monkeypatch):
     mod.handle_zpool_history(
         {"host": "h1", "pool": "tank", "internal": True, "long": True, "tail_lines": 50}
     )
-    assert cap["cmd"] == "LC_ALL=C zpool history -i -l -- tank | tail -n 50"
+    assert cap["cmd"].startswith("LC_ALL=C zpool history -i -l -- tank | awk -v n=50 '")
 
 
 @pytest.mark.parametrize("bad", [0, 10001, True, "10"])
@@ -329,6 +339,126 @@ def test_zpool_events_all_flags(monkeypatch):
         {"host": "h1", "pool": "tank", "verbose": True, "scripted": True, "tail_lines": 10}
     )
     assert cap["cmd"] == "LC_ALL=C zpool events -v -H -- tank | tail -n 10"
+
+
+def _run_pipe(cmd: str, stdin: str) -> str:
+    import shutil
+    import subprocess
+
+    if shutil.which("awk") is None:
+        pytest.skip("awk not available")
+    pipe = cmd.split(" | ", 1)[1]
+    return subprocess.run(["sh", "-c", pipe], input=stdin, capture_output=True, text=True).stdout
+
+
+_HISTORY_SAMPLE = """\
+History for 'backup':
+2026-11-04.16:30:00 zpool create backup
+2026-11-05.00:00:00 zfs create backup/a
+2026-11-06.00:00:00 zfs create backup/b
+
+History for 'home':
+2026-11-04.16:34:53 zpool create home
+
+"""
+
+
+def test_zpool_history_tails_per_pool():
+    out = _run_pipe(mod.build_remote_cmd_zpool_history(tail_lines=2), _HISTORY_SAMPLE)
+    assert out == (
+        "History for 'backup':\n"
+        "2026-11-05.00:00:00 zfs create backup/a\n"
+        "2026-11-06.00:00:00 zfs create backup/b\n\n"
+        "History for 'home':\n"
+        "2026-11-04.16:34:53 zpool create home\n\n"
+    )
+
+
+def test_zpool_history_sudo_only_on_zpool(monkeypatch):
+    monkeypatch.setenv("LINUX_INFO_SUDO", "1")
+    cmd = mod.build_remote_cmd_zpool_history()
+    assert cmd.startswith("LC_ALL=C sudo -n zpool history | awk ")
+    assert cmd.count("sudo") == 1
+
+
+def test_zpool_history_truncation(monkeypatch):
+    _stub(
+        monkeypatch, SshResult(stdout=b"x", stderr=b"", exit_code=0, truncated=True, duration_ms=1)
+    )
+    assert mod.handle_zpool_history({"host": "h1"})["truncated"] is True
+
+
+_EVENTS_SAMPLE = """\
+TIME                           CLASS
+Dec 22 2026 16:01:40.134349416 sysevent.fs.zfs.history_event
+Dec 22 2026 16:01:41.134349416 ereport.fs.zfs.checksum
+Dec 22 2026 16:01:42.134349416 sysevent.fs.zfs.scrub_finish
+"""
+
+_EVENTS_VERBOSE_SAMPLE = """\
+TIME                           CLASS
+Dec 22 2026 16:01:40.134349416 sysevent.fs.zfs.history_event
+        history_internal_name = "receive"
+
+Dec 22 2026 16:01:41.134349416 ereport.fs.zfs.checksum
+        pool = "tank"
+
+"""
+
+
+def test_zpool_events_no_filter_no_awk(monkeypatch):
+    cap = _stub(monkeypatch)
+    mod.handle_zpool_events({"host": "h1", "classes": None, "exclude_classes": None})
+    assert "awk" not in cap["cmd"]
+
+
+def test_zpool_events_filter_cmd(monkeypatch):
+    cap = _stub(monkeypatch)
+    mod.handle_zpool_events(
+        {"host": "h1", "classes": ["ereport", "sysevent"], "exclude_classes": ["sysevent.x"]}
+    )
+    assert cap["cmd"].startswith(
+        "LC_ALL=C zpool events | awk -v inc=ereport,sysevent -v exc=sysevent.x '"
+    )
+    assert cap["cmd"].endswith("' | tail -n 200")
+
+
+def test_zpool_events_exclude():
+    cmd = mod.build_remote_cmd_zpool_events(exclude_classes=["sysevent.fs.zfs.history_event"])
+    out = _run_pipe(cmd, _EVENTS_SAMPLE)
+    assert "history_event" not in out
+    assert "ereport.fs.zfs.checksum" in out and "scrub_finish" in out
+    assert out.startswith("TIME")
+
+
+def test_zpool_events_include_prefix():
+    out = _run_pipe(mod.build_remote_cmd_zpool_events(classes=["ereport"]), _EVENTS_SAMPLE)
+    assert out.splitlines()[1:] == ["Dec 22 2026 16:01:41.134349416 ereport.fs.zfs.checksum"]
+
+
+def test_zpool_events_verbose_drops_whole_event():
+    cmd = mod.build_remote_cmd_zpool_events(
+        verbose=True, exclude_classes=["sysevent.fs.zfs.history_event"]
+    )
+    out = _run_pipe(cmd, _EVENTS_VERBOSE_SAMPLE)
+    assert "history_internal_name" not in out
+    assert 'pool = "tank"' in out
+
+
+@pytest.mark.parametrize("key", ["classes", "exclude_classes"])
+@pytest.mark.parametrize(
+    "bad", [[], ["Ereport"], ["a,b"], ["a b"], ["a'b"], ["-x"], ["a\n"], ["a\x00"], [1], "ereport"]
+)
+def test_zpool_events_rejects_bad_classes(monkeypatch, key, bad):
+    _stub(monkeypatch)
+    with pytest.raises(ValueError):
+        mod.handle_zpool_events({"host": "h1", key: bad})
+
+
+def test_zpool_events_rejects_too_many_classes(monkeypatch):
+    _stub(monkeypatch)
+    with pytest.raises(ValueError):
+        mod.handle_zpool_events({"host": "h1", "classes": [f"c{i}" for i in range(17)]})
 
 
 def test_zpool_events_never_clears_or_follows():
@@ -416,7 +546,26 @@ def test_zfs_list_rejects(monkeypatch, extra):
 def test_zfs_get_default(monkeypatch):
     cap = _stub(monkeypatch)
     mod.handle_zfs_get({"host": "h1"})
-    assert cap["cmd"] == "LC_ALL=C zfs get -- all"
+    assert cap["cmd"] == "LC_ALL=C zfs get -t filesystem,volume -- all"
+
+
+def test_zfs_get_recursive_skips_snapshots_by_default(monkeypatch):
+    cap = _stub(monkeypatch)
+    mod.handle_zfs_get({"host": "h1", "dataset": "tank", "recursive": True})
+    assert cap["cmd"] == "LC_ALL=C zfs get -r -t filesystem,volume -- all tank"
+
+
+@pytest.mark.parametrize("ds", ["tank/a@snap", "tank#bm"])
+def test_zfs_get_named_snapshot_no_default_types(monkeypatch, ds):
+    cap = _stub(monkeypatch)
+    mod.handle_zfs_get({"host": "h1", "dataset": ds})
+    assert cap["cmd"] == f"LC_ALL=C zfs get -- all {shlex.quote(ds)}"
+
+
+def test_zfs_get_explicit_types_win(monkeypatch):
+    cap = _stub(monkeypatch)
+    mod.handle_zfs_get({"host": "h1", "recursive": True, "types": ["all"]})
+    assert cap["cmd"] == "LC_ALL=C zfs get -r -t all -- all"
 
 
 def test_zfs_get_all_flags(monkeypatch):

@@ -49,7 +49,7 @@ Parsing is **optional per tool** (`ToolSpec.parser`). When `output_mode` is non-
 | `skipped_truncated` | Output hit `LINUX_INFO_MAX_BYTES`; not parsed (partial data would mislead). | yes |
 | `error: <ExcName>` | Parser raised; exception type recorded. | yes |
 
-`raw` mode sets no `parse_status` (zero behavior change). v1 ships reference parsers for `df` (list of mount rows), `free` (list of samples, each `{mem, swap}`) and `mdstat` (arrays with member/sync/degraded state, see §89); `interval`/`count` multi-sample `free` parses to one entry per sample. Native-JSON tools (`lsblk`, `findmnt`, etc.) are out of scope — they emit JSON only when their own flag is set.
+`raw` mode sets no `parse_status` (zero behavior change). v1 ships reference parsers for `df` (list of mount rows), `free` (list of samples, each `{mem, swap}`), `mdstat` (arrays with member/sync/degraded state, see §89) and `zpool_list` (pool rows, see §81); `interval`/`count` multi-sample `free` parses to one entry per sample. Native-JSON tools (`lsblk`, `findmnt`, etc.) are out of scope — they emit JSON only when their own flag is set.
 
 ## Tools
 
@@ -1310,6 +1310,7 @@ Pool health, vdev tree, read/write/checksum errors, scrub/resilver progress.
 
 **Behavior**
 - Remote command: `LC_ALL=C zpool list [flags...] [-o <props>] [-- <pool>]`.
+- Parser (`parse_zpool_list`): header row → list of pool dicts keyed by lowercased column name; `-` → `null`, all-digit values → int, everything else kept as string (`3.98T`, `10%`). With `verbose`, indented rows and `logs`/`cache`/`spare`/`special`/`dedup` group rows nest under the preceding pool as `vdevs`. `json` output is returned as decoded JSON. Header-less (`scripted`) output raises → `parse_status: error: ValueError`.
 
 **Returns** `{stdout, stderr, exit_code, truncated}`.
 
@@ -1351,7 +1352,8 @@ Commands applied to pools. Privilege-prone (`sudo -n` when `LINUX_INFO_SUDO`).
 - `tail_lines: int | None` — `[1, 10000]`, default `200`.
 
 **Behavior**
-- Remote command: `LC_ALL=C [sudo -n] zpool history [-i] [-l] [-- <pool>] | tail -n <N>`. Exit code is `tail`'s (as `dmesg`); check `stderr`.
+- `tail_lines` applies **per pool**: the last N entries of each `History for '<pool>':` section, so one busy pool cannot push the others out.
+- Remote command: `LC_ALL=C [sudo -n] zpool history [-i] [-l] [-- <pool>] | awk -v n=<N> '<per-section ring buffer>'`. The awk program is a fixed string; only the validated integer is interpolated. Exit code is `awk`'s; check `stderr`.
 
 **Returns** `{stdout, stderr, exit_code, truncated}`.
 
@@ -1363,10 +1365,12 @@ ZFS event log (I/O and checksum errors, state changes). Privilege-prone. `-c` (c
 - `host: str` — required.
 - `pool: str | None` — as §80.
 - `verbose` (`-v`), `scripted` (`-H`): `bool | None`.
-- `tail_lines: int | None` — `[1, 10000]`, default `200`. Cuts by line, so with `verbose` the first event may be partial.
+- `classes: list[str] | None` — keep only events whose class starts with one of these prefixes (e.g. `ereport`).
+- `exclude_classes: list[str] | None` — drop events whose class starts with one of these prefixes (e.g. `sysevent.fs.zfs.history_event`, which duplicates `zpool_history`). Both: 1–16 entries, each `re.fullmatch` `[a-z][a-z0-9_.]{0,127}`; applied together (include, then exclude).
+- `tail_lines: int | None` — `[1, 10000]`, default `200`. Cuts by line after filtering, so with `verbose` the first event may be partial.
 
 **Behavior**
-- Remote command: `LC_ALL=C [sudo -n] zpool events [-v] [-H] [-- <pool>] | tail -n <N>`.
+- Remote command: `LC_ALL=C [sudo -n] zpool events [-v] [-H] [-- <pool>] [| awk -v inc=<a,b> -v exc=<c,d> '<filter>'] | tail -n <N>`. The awk stage is emitted only when a filter is set. An event starts on a non-indented line whose last field is its class; `verbose` detail lines inherit their event's keep/drop, so whole events are filtered. The `TIME CLASS` header is kept.
 
 **Returns** `{stdout, stderr, exit_code, truncated}`.
 
@@ -1396,6 +1400,7 @@ ZFS event log (I/O and checksum errors, state changes). Privilege-prone. `-c` (c
 - `sources: list[str] | None` — whitelist `local`, `default`, `inherited`, `temporary`, `received`, `none` → `-s <a,b>`.
 
 **Behavior**
+- When `types` is unset and `dataset` does not name a snapshot/bookmark (`@`/`#`), `types` defaults to `filesystem,volume`. Plain `zfs get` and `-r` otherwise walk every snapshot, which multiplies output by the snapshot count. Pass `types: ["snapshot"]` or `["all"]` to include them.
 - Remote command: `LC_ALL=C zfs get [flags...] [-d N] [-t types] [-s sources] -- <props> [<dataset>]`.
 
 **Returns** `{stdout, stderr, exit_code, truncated}`.

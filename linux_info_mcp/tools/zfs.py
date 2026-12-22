@@ -10,6 +10,7 @@ from ..validate import reject_unsafe_chars, validate_host, validate_int_in_range
 from . import ToolSpec
 from ._common import decode_text as _decode_text
 from ._common import validate_bool as _bool
+from ._parsers import parse_zpool_list
 
 # Pool names must begin with a letter (zpool(8)); this also keeps a pool positional from being
 # mistaken for the numeric interval/count trailing args of `zpool iostat`.
@@ -19,6 +20,9 @@ _PROP_RE = re.compile(r"[a-z][a-z0-9_.:@-]{0,127}")
 _TYPE_WHITELIST = {"filesystem", "volume", "snapshot", "bookmark", "all"}
 _SOURCE_WHITELIST = {"local", "default", "inherited", "temporary", "received", "none"}
 _MAX_PROPS = 32
+_EVENT_CLASS_RE = re.compile(r"[a-z][a-z0-9_.]{0,127}")
+_MAX_EVENT_CLASSES = 16
+_ZFS_GET_DEFAULT_TYPES = ["filesystem", "volume"]
 _SAMPLE_MAX_SECONDS = 20
 
 
@@ -372,6 +376,18 @@ ZPOOL_GET_SCHEMA = {
 # ---------------------------------------------------------------------------
 
 
+# Keeps the last n entries of each "History for 'pool':" section (ring buffer), so one busy
+# pool cannot push the others out of a global tail.
+_HISTORY_TAIL_AWK = (
+    'function flush(  i, s) { if (hdr != "") print hdr; s = (c > n) ? c - n : 0; '
+    'for (i = s; i < c; i++) print buf[i % n]; if (hdr != "" || c) print ""; '
+    'hdr = ""; c = 0 } '
+    "/^History for /{ flush(); hdr = $0; next } "
+    "NF { buf[c % n] = $0; c++ } "
+    "END { flush() }"
+)
+
+
 def build_remote_cmd_zpool_history(
     *,
     pool: str | None = None,
@@ -379,12 +395,12 @@ def build_remote_cmd_zpool_history(
     long: bool = False,
     tail_lines: int = 200,
 ) -> str:
-    """Build LC_ALL=C zpool history command string, tail-bounded."""
+    """Build LC_ALL=C zpool history command string, tail-bounded per pool."""
     parts = ["LC_ALL=C", *sudo_tokens(), "zpool", "history"]
     _flags(parts, [(internal, "-i"), (long, "-l")])
     if pool is not None:
         parts += ["--", shlex.quote(pool)]
-    parts += ["|", "tail", "-n", str(tail_lines)]
+    parts += ["|", "awk", "-v", f"n={tail_lines}", shlex.quote(_HISTORY_TAIL_AWK)]
     return " ".join(parts)
 
 
@@ -418,18 +434,53 @@ ZPOOL_HISTORY_SCHEMA = {
 # ---------------------------------------------------------------------------
 
 
+def _validate_event_classes(value, label: str) -> list[str]:
+    def check(v):
+        if not isinstance(v, str) or not v:
+            raise ValueError(f"{label} entries must be non-empty strings")
+        reject_unsafe_chars(v, label)
+        if not _EVENT_CLASS_RE.fullmatch(v):
+            raise ValueError(f"{label} entry must match ^[a-z][a-z0-9_.]{{0,127}}$: {v!r}")
+        return v
+
+    return _validate_name_list(value, label=label, check=check, max_items=_MAX_EVENT_CLASSES)
+
+
+# An event starts on a non-indented line whose last field is its class; -v detail lines are
+# indented and inherit their event's keep/drop decision. Class match is by prefix.
+_EVENTS_FILTER_AWK = (
+    'function hit(cls, list,  k, a, m) { m = split(list, a, ","); '
+    "for (k = 1; k <= m; k++) if (index(cls, a[k]) == 1) return 1; return 0 } "
+    'NR == 1 && $1 == "TIME" { print; next } '
+    '/^[^ \\t]/ { keep = (inc == "" || hit($NF, inc)) && !(exc != "" && hit($NF, exc)) } '
+    "keep { print }"
+)
+
+
 def build_remote_cmd_zpool_events(
     *,
     pool: str | None = None,
     verbose: bool = False,
     scripted: bool = False,
+    classes: list[str] | None = None,
+    exclude_classes: list[str] | None = None,
     tail_lines: int = 200,
 ) -> str:
-    """Build LC_ALL=C zpool events command string, tail-bounded."""
+    """Build LC_ALL=C zpool events command string, class-filtered and tail-bounded."""
     parts = ["LC_ALL=C", *sudo_tokens(), "zpool", "events"]
     _flags(parts, [(verbose, "-v"), (scripted, "-H")])
     if pool is not None:
         parts += ["--", shlex.quote(pool)]
+    if classes or exclude_classes:
+        parts += [
+            "|",
+            "awk",
+            "-v",
+            shlex.quote("inc=" + ",".join(classes or [])),
+            "-v",
+            shlex.quote("exc=" + ",".join(exclude_classes or [])),
+            shlex.quote(_EVENTS_FILTER_AWK),
+        ]
     parts += ["|", "tail", "-n", str(tail_lines)]
     return " ".join(parts)
 
@@ -440,6 +491,10 @@ def handle_zpool_events(args: dict) -> dict:
         pool=_opt(args, "pool", _validate_pool),
         verbose=_bool(args.get("verbose"), "verbose"),
         scripted=_bool(args.get("scripted"), "scripted"),
+        classes=_opt(args, "classes", lambda v: _validate_event_classes(v, "classes")),
+        exclude_classes=_opt(
+            args, "exclude_classes", lambda v: _validate_event_classes(v, "exclude_classes")
+        ),
         tail_lines=_tail_lines(args, 200),
     )
     return _result(run_ssh(host, cmd))
@@ -452,6 +507,8 @@ ZPOOL_EVENTS_SCHEMA = {
         "pool": {"type": ["string", "null"]},
         "verbose": {"type": ["boolean", "null"]},
         "scripted": {"type": ["boolean", "null"]},
+        "classes": {"type": ["array", "null"], "items": {"type": "string"}},
+        "exclude_classes": {"type": ["array", "null"], "items": {"type": "string"}},
         "tail_lines": {"type": ["integer", "null"]},
     },
     "required": ["host"],
@@ -555,7 +612,9 @@ def build_remote_cmd_zfs_get(
     parsable: bool = False,
     json_out: bool = False,
 ) -> str:
-    """Build LC_ALL=C zfs get command string."""
+    """Build LC_ALL=C zfs get command string. Snapshots/bookmarks only when asked for."""
+    if types is None and (dataset is None or not re.search(r"[@#]", dataset)):
+        types = _ZFS_GET_DEFAULT_TYPES
     parts = ["LC_ALL=C", "zfs", "get"]
     _flags(parts, [(recursive, "-r"), (scripted, "-H"), (parsable, "-p"), (json_out, "-j")])
     if depth is not None:
@@ -690,10 +749,11 @@ TOOLS: list[ToolSpec] = [
         name="zpool_list",
         description=(
             "Run 'zpool list' (pool size, alloc, free, frag, cap, health) on a remote host via "
-            f"SSH. {_RET}"
+            f"SSH. output_mode=parsed needs the header row (not scripted) or json. {_RET}"
         ),
         input_schema=ZPOOL_LIST_SCHEMA,
         handler=handle_zpool_list,
+        parser=parse_zpool_list,
     ),
     ToolSpec(
         name="zpool_iostat",
@@ -713,8 +773,8 @@ TOOLS: list[ToolSpec] = [
     ToolSpec(
         name="zpool_history",
         description=(
-            "Run 'zpool history' (commands applied to pools) via SSH, last tail_lines lines "
-            f"(default 200). Privilege-prone. {_RET}"
+            "Run 'zpool history' (commands applied to pools) via SSH, last tail_lines entries "
+            f"per pool (default 200). Privilege-prone. {_RET}"
         ),
         input_schema=ZPOOL_HISTORY_SCHEMA,
         handler=handle_zpool_history,
@@ -723,7 +783,9 @@ TOOLS: list[ToolSpec] = [
         name="zpool_events",
         description=(
             "Run 'zpool events' (ZFS event log: I/O errors, checksum errors, state changes) via "
-            f"SSH, last tail_lines lines (default 200). Never clears events. Privilege-prone. {_RET}"
+            "SSH, last tail_lines lines (default 200). classes / exclude_classes filter by class "
+            "prefix (e.g. exclude_classes=[sysevent.fs.zfs.history_event], classes=[ereport]). "
+            f"Never clears events. Privilege-prone. {_RET}"
         ),
         input_schema=ZPOOL_EVENTS_SCHEMA,
         handler=handle_zpool_events,
@@ -739,7 +801,11 @@ TOOLS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="zfs_get",
-        description=f"Run 'zfs get' for dataset properties (default all) via SSH. {_RET}",
+        description=(
+            "Run 'zfs get' for dataset properties (default all) via SSH. Filesystems and volumes "
+            "only, unless types includes snapshot/bookmark/all or dataset names a snapshot. "
+            f"{_RET}"
+        ),
         input_schema=ZFS_GET_SCHEMA,
         handler=handle_zfs_get,
     ),

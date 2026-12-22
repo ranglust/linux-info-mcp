@@ -120,10 +120,9 @@ def test_zfs_raid_privileged_tools_sudo(monkeypatch):
     from linux_info_mcp.tools import raid, zfs
 
     monkeypatch.setenv("LINUX_INFO_SUDO", "1")
-    assert (
-        zfs.build_remote_cmd_zpool_history(pool="tank")
-        == "LC_ALL=C sudo -n zpool history -- tank | tail -n 200"
-    )
+    hist = zfs.build_remote_cmd_zpool_history(pool="tank")
+    assert hist.startswith("LC_ALL=C sudo -n zpool history -- tank | awk -v n=200 ")
+    assert hist.count("sudo") == 1
     assert zfs.build_remote_cmd_zpool_events() == "LC_ALL=C sudo -n zpool events | tail -n 200"
     assert raid.build_remote_cmd_mdadm_detail() == "LC_ALL=C sudo -n mdadm --detail --scan"
     assert (

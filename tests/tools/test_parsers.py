@@ -1,6 +1,6 @@
 import pytest
 
-from linux_info_mcp.tools._parsers import parse_df, parse_free, parse_mdstat
+from linux_info_mcp.tools._parsers import parse_df, parse_free, parse_mdstat, parse_zpool_list
 
 # ---------------------------------------------------------------------------
 # parse_df
@@ -245,3 +245,69 @@ def test_parse_mdstat_rejects_non_mdstat(bad):
 def test_parse_mdstat_ignores_junk_lines():
     out = parse_mdstat("Personalities : [raid1]\nweird line\nmd0 : active raid1 sda[0]\n zzz\n")
     assert out["arrays"][0]["devices"] == [{"name": "sda", "role": 0, "flags": []}]
+
+
+# ---------------------------------------------------------------------------
+# parse_zpool_list
+# ---------------------------------------------------------------------------
+
+_ZPL_DEFAULT = """\
+NAME     SIZE  ALLOC   FREE  CKPOINT  EXPANDSZ   FRAG    CAP  DEDUP    HEALTH  ALTROOT
+backup  3.98T  2.38T  1.60T        -         -    10%    59%  1.00x    ONLINE  -
+home     298G   132G   166G        -         -    30%    44%  1.00x    ONLINE  -
+"""
+
+_ZPL_PARSABLE = """\
+NAME           SIZE         ALLOC          FREE  CKPOINT  EXPANDSZ   FRAG    CAP  DEDUP    HEALTH  ALTROOT
+home   319975063552        288358400  319686705152        -         -      0      0   1.00    ONLINE  -
+"""
+
+_ZPL_VERBOSE = """\
+NAME                       SIZE  ALLOC   FREE  CKPOINT  EXPANDSZ   FRAG    CAP  DEDUP    HEALTH  ALTROOT
+tank                      3.98T  2.38T  1.60T        -         -    10%    59%  1.00x    ONLINE  -
+  mirror-0                3.98T  2.38T  1.60T        -         -    10%  59.8%      -    ONLINE
+    sda                       -      -      -        -         -      -      -      -    ONLINE
+logs                          -      -      -        -         -      -      -      -         -
+  nvme0n1                  100G   1.0G    99G        -         -     0%  1.00%      -    ONLINE
+"""
+
+
+def test_zpool_list_default():
+    rows = parse_zpool_list(_ZPL_DEFAULT)
+    assert [r["name"] for r in rows] == ["backup", "home"]
+    assert rows[0]["size"] == "3.98T"
+    assert rows[0]["frag"] == "10%"
+    assert rows[0]["health"] == "ONLINE"
+    assert rows[0]["ckpoint"] is None and rows[0]["altroot"] is None
+    assert "vdevs" not in rows[0]
+
+
+def test_zpool_list_parsable_ints():
+    (row,) = parse_zpool_list(_ZPL_PARSABLE)
+    assert row["size"] == 319975063552
+    assert row["frag"] == 0
+    assert row["dedup"] == "1.00"
+
+
+def test_zpool_list_verbose_nests_vdevs():
+    (pool,) = parse_zpool_list(_ZPL_VERBOSE)
+    assert pool["name"] == "tank"
+    assert [v["name"] for v in pool["vdevs"]] == ["mirror-0", "sda", "logs", "nvme0n1"]
+    assert pool["vdevs"][1]["health"] == "ONLINE"
+
+
+def test_zpool_list_json():
+    assert parse_zpool_list('{"output_version": {}, "pools": {"home": {}}}') == {
+        "output_version": {},
+        "pools": {"home": {}},
+    }
+
+
+def test_zpool_list_empty():
+    assert parse_zpool_list("") == []
+
+
+@pytest.mark.parametrize("bad", ["home\t298G\t132G\n", "garbage here\n"])
+def test_zpool_list_rejects_headerless(bad):
+    with pytest.raises(ValueError):
+        parse_zpool_list(bad)
